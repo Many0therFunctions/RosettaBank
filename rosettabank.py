@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import os
 import sys
+import zlib
 
 # ---------------------------------------------------------------------------
 # Wordlist loading
@@ -32,13 +33,13 @@ def load_wordlist(filename: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Core derivation — single hash, divided into N parts per output
+# Core derivation — hash N times, then encode per each chain's real format
 # ---------------------------------------------------------------------------
 
-# Algorithms that output >= 48 bytes (384 bits) natively.
-# This guarantees each hex chunk (when divided into 25 parts) is >= 3 chars,
-# giving a max value >= 4095, which fully covers both wordlists (1626, 2048).
-# Derivation is: hash N times, take the hex string. No extension, no truncation.
+# Every chain output must be a VALID, importable seed phrase:
+#   - BIP-39 (BTC/ETH/SOL): entropy from the hash + SHA-256 checksum -> 11-bit words
+#   - Monero: 256-bit key from the hash -> 24 words + CRC-32 checksum word
+# The root hash must be >= 32 bytes; all allowed algorithms output >= 48 bytes.
 ALLOWED_ALGOS = ["sha512", "sha3_512", "blake2b", "sha384", "sha3_384"]
 
 
@@ -62,94 +63,61 @@ def derive_root_hash(passphrase: str, algorithm: str, iterations: int) -> str:
     return data.hex()
 
 
-def _hex_chunks_to_indices(hex_str: str, count: int, wordlist_size: int) -> list[int]:
-    """
-    Split a hex string into `count` equal chunks. Each chunk's hex value
-    (mod wordlist_size) is a word index.
-
-    This is the core chunking: the hex string is divided into N parts,
-    each part is a number, that number is the index.
-
-    Example (SHA-512, 25 Monero words):
-        hex_str = "a3f2b8c9d1e4..."  (128 chars)
-        chunk_size = 128 // 25 = 5
-        chunk[0] = "a3f2b" → int("a3f2b", 16) = 669435 → 669435 % 1626 = 1047 → wordlist[1047]
-        chunk[1] = "8c9d1" → int("8c9d1", 16) = 577585 → 577585 % 1626 = 1234 → wordlist[1234]
-        ...
-    """
-    chunk_size = len(hex_str) // count
-    indices = []
-    for i in range(count):
-        chunk = hex_str[i * chunk_size : (i + 1) * chunk_size]
-        indices.append(int(chunk, 16) % wordlist_size)
-    return indices
-
-
-# ---------------------------------------------------------------------------
-# BIP-39 mnemonic (Bitcoin, Ethereum, Solana) — 2048 words
-# ---------------------------------------------------------------------------
-
 def bip39_mnemonic(root_hex: str, word_count: int, wordlist: list[str]) -> str:
     """
-    Generate a valid BIP-39 mnemonic from the root hex string.
+    Valid BIP-39 mnemonic (Bitcoin / Ethereum / Solana).
 
-    The first `word_count` hex chunks provide the entropy. BIP-39 requires
-    a checksum for wallet compatibility:
-      - 12 words: 128 bits entropy + 4-bit checksum
-      - 24 words: 256 bits entropy + 8-bit checksum
-
-    Process:
-      1. Take the first (entropy_bits/8) bytes of the root hash as entropy
-      2. Compute BIP-39 checksum = first N bits of SHA-256(entropy)
-      3. Combine [entropy | checksum], split into 11-bit indices
+    entropy = first 16 bytes (12 words) or 32 bytes (24 words) of the root hash.
+    checksum = first (ENT/32) bits of SHA-256(entropy). combined = entropy | checksum,
+    split into 11-bit word indices (first word = most significant). Wallets verify the
+    checksum, so it must be present for the phrase to import.
     """
     if word_count == 12:
-        entropy_bytes = 16   # 128 bits
-        checksum_bits = 4
+        entropy_bytes, cs_bits = 16, 4
     elif word_count == 24:
-        entropy_bytes = 32   # 256 bits
-        checksum_bits = 8
+        entropy_bytes, cs_bits = 32, 8
     else:
         raise ValueError("word_count must be 12 or 24")
 
-    # Entropy = first N bytes of the root hash
-    entropy = bytes.fromhex(root_hex[:entropy_bytes * 2])
-
-    # BIP-39 checksum: first `checksum_bits` of SHA-256(entropy)
-    h = hashlib.sha256(entropy).digest()
-    checksum = h[0] >> (8 - checksum_bits)
-
-    # Combine: [entropy | checksum] → split into 11-bit indices
-    total_bits = len(entropy) * 8 + checksum_bits
-    combined = (int.from_bytes(entropy, "big") << checksum_bits) | checksum
+    entropy = bytes.fromhex(root_hex[: entropy_bytes * 2])
+    checksum = hashlib.sha256(entropy).digest()[0] >> (8 - cs_bits)
+    combined = (int.from_bytes(entropy, "big") << cs_bits) | checksum
 
     words = []
     for i in range(word_count):
-        bit_pos = (word_count - 1 - i) * 11
-        index = (combined >> bit_pos) & 0x7FF
+        index = (combined >> ((word_count - 1 - i) * 11)) & 0x7FF
         words.append(wordlist[index])
-
     return " ".join(words)
 
 
-# ---------------------------------------------------------------------------
-# Monero mnemonic — 1626 words, 25 chunks
-# ---------------------------------------------------------------------------
-
 def monero_mnemonic(root_hex: str, wordlist: list[str]) -> str:
     """
-    Generate a Monero 25-word mnemonic by splitting the root hex string
-    into 25 equal chunks. Each chunk's hex value (mod 1626) is a word index.
+    Valid Monero 25-word mnemonic (1626-word list).
 
-    SHA-512 produces 128 hex chars. 128 // 25 = 5 chars per chunk.
-    Each 5-char chunk is a number 0..0xFFFFF (max 1,048,575).
-    1,048,575 % 1626 gives a valid index into the 1626-word list.
-
-    Verifiable by hand: write the hash, cut into 25 pieces of 5, look up each.
+    key = first 32 bytes of the root hash (256-bit). Split into eight 4-byte
+    little-endian uint32 groups; each group x -> 3 words (redundant base-1626):
+        w1 = x % 1626
+        w2 = (x // 1626 + w1) % 1626
+        w3 = (x // 1626 // 1626 + w2) % 1626
+    That's 24 data words. The 25th word is a checksum: trim the 24 words to 3
+    letters each, concatenate, CRC-32, % 24 -> repeat that data word (NOT an
+    index into the 1626 list). Monero rejects a bad checksum.
     """
     W = len(wordlist)  # 1626
-    indices = _hex_chunks_to_indices(root_hex, 25, W)
-    return " ".join(wordlist[i] for i in indices)
+    key = bytes.fromhex(root_hex[:64])  # first 32 bytes = 256-bit key
+
+    words = []
+    for i in range(8):
+        x = int.from_bytes(key[i * 4 : (i + 1) * 4], "little")
+        w1 = x % W
+        w2 = ((x // W) + w1) % W
+        w3 = (((x // W) // W) + w2) % W
+        words += [wordlist[w1], wordlist[w2], wordlist[w3]]
+
+    trimmed = "".join(w[:3] for w in words)
+    checksum_index = zlib.crc32(trimmed.encode("utf-8")) % len(words)
+    words.append(words[checksum_index])
+    return " ".join(words)
 
 
 # ---------------------------------------------------------------------------
@@ -160,10 +128,10 @@ def derive_all(passphrase: str, algorithm: str, iterations: int) -> dict:
     """
     Derive seed phrases for all supported chains from one passphrase.
 
-    The root hash (128-char hex string) is the single source:
-      - BIP-39 12-word: first 32 hex chars as entropy + checksum → 12 words
-      - BIP-39 24-word: first 64 hex chars as entropy + checksum → 24 words
-      - Monero 25-word: 128 hex chars split into 25 chunks of 5 → 25 words
+    The root hash is the single source. Each chain encodes it per its own real
+    format so the result imports cleanly:
+      - BIP-39 12/24-word: hash entropy + SHA-256 checksum (BTC/ETH/SOL)
+      - Monero 25-word: hash as 256-bit key -> 24 words + CRC-32 checksum word
     """
     root_hex = derive_root_hash(passphrase, algorithm, iterations)
 
